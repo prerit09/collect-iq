@@ -97,7 +97,18 @@ class HuggingFaceNLPEngine:
                 found.append(label.replace("_", " "))
         return found[:3]  # max 3
 
-    def _score_to_tone(self, score: float) -> str:
+    # Keywords that indicate negotiation willingness (override aggressive classification)
+    NEGOTIATING_KW = [
+        "can only pay", "pay half", "next month", "instalment", "small amount",
+        "need confirmation", "in writing", "i will pay", "arrange", "manage",
+        "work something out", "split", "part payment"
+    ]
+
+    def _score_to_tone(self, score: float, texts: list[str]) -> str:
+        combined = " ".join(texts).lower()
+        # If negotiating keywords present, never classify as aggressive
+        if any(k in combined for k in self.NEGOTIATING_KW):
+            return "neutral" if score < 0.2 else "empathetic"
         if score < -0.25:
             return "aggressive"
         elif score > 0.2:
@@ -110,7 +121,11 @@ class HuggingFaceNLPEngine:
         avg_len = np.mean([len(t.split()) for t in texts])
         return "high" if avg_len > 12 else "medium" if avg_len > 5 else "low"
 
-    def _willingness(self, score: float, stress: list[str]) -> str:
+    def _willingness(self, score: float, stress: list[str], texts: list[str]) -> str:
+        combined = " ".join(texts).lower()
+        # Negotiating language = possible even if sentiment is negative
+        if any(k in combined for k in self.NEGOTIATING_KW):
+            return "possible"
         if score > 0.3 and not stress:
             return "likely"
         elif score < -0.3 or len(stress) >= 2:
@@ -155,10 +170,10 @@ class HuggingFaceNLPEngine:
             score = self._keyword_score(customer_texts)
             method = "keyword"
 
-        tone       = self._score_to_tone(score)
+        tone       = self._score_to_tone(score, customer_texts)
         engagement = self._score_to_engagement(customer_texts)
         stress     = self._detect_stress(customer_texts)
-        wtp        = self._willingness(score, stress)
+        wtp        = self._willingness(score, stress, customer_texts)
         approach   = self._recommended_approach(tone, stress, wtp)
 
         insight = (
