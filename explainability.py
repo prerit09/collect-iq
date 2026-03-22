@@ -35,6 +35,77 @@ class SHAPExplainer:
         "prev_strategy_plan":         "Previously on payment plan",
     }
 
+    # Customer-contextual explanation templates per feature
+    CONTEXT_TEMPLATES = {
+        "bank_balance": {
+            "decreases": lambda c: (
+                f"Bank balance is €{c.get('bank_balance',0):,} — only "
+                f"{c.get('bank_balance',0)/max(c.get('outstanding_amount',1),1):.0%} of the outstanding debt. "
+                f"Insufficient funds to cover the full balance."
+                if c.get('bank_balance',0) < c.get('outstanding_amount',0)
+                else f"Bank balance of €{c.get('bank_balance',0):,} is low relative to outstanding debt of €{c.get('outstanding_amount',0):,}."
+            ),
+            "increases": lambda c: f"Bank balance of €{c.get('bank_balance',0):,} suggests sufficient funds to cover the outstanding amount.",
+        },
+        "outstanding_amount": {
+            "decreases": lambda c: (
+                f"Outstanding debt of €{c.get('outstanding_amount',0):,} is "
+                f"{c.get('outstanding_amount',0)/max(c.get('salary',1),1):.1f}x the monthly salary — "
+                f"a significant burden relative to income."
+            ),
+            "increases": lambda c: f"Outstanding amount of €{c.get('outstanding_amount',0):,} is manageable relative to monthly salary of €{c.get('salary',0):,}.",
+        },
+        "days_past_due": {
+            "decreases": lambda c: f"Account is {c.get('days_past_due',0)} days past due — the longer overdue, the harder recovery becomes.",
+            "increases": lambda c: (
+                f"Only {c.get('days_past_due',0)} day(s) past due — very early stage, "
+                f"high likelihood of payment before further escalation."
+                if c.get('days_past_due',0) <= 5
+                else f"{c.get('days_past_due',0)} days past due — still within recoverable range."
+            ),
+        },
+        "salary": {
+            "decreases": lambda c: f"Monthly salary of €{c.get('salary',0):,} may be insufficient to service the debt alongside other expenses.",
+            "increases": lambda c: f"Monthly salary of €{c.get('salary',0):,} provides sufficient income to service the outstanding balance.",
+        },
+        "num_messages_sent": {
+            "decreases": lambda c: f"{c.get('num_messages_sent',0)} messages sent without resolution — repeated contact without success reduces likelihood.",
+            "increases": lambda c: f"Few contact attempts so far — customer has not yet been over-contacted.",
+        },
+        "num_attempts_before_success": {
+            "decreases": lambda c: f"Required {c.get('num_attempts_before_success',0)} attempts previously — this customer typically needs multiple contacts.",
+            "increases": lambda c: f"Previously resolved quickly — customer is likely to respond to first contact.",
+        },
+        "emp_employed": {
+            "increases": lambda c: "Customer is in full-time employment — stable income source increases repayment likelihood.",
+            "decreases": lambda c: "Customer is not in full-time employment — income stability is a concern.",
+        },
+        "emp_self_employed": {
+            "decreases": lambda c: "Self-employed income is irregular — less predictable cash flow increases default risk.",
+            "increases": lambda c: "Self-employment indicates active income generation.",
+        },
+        "emp_part_time": {
+            "decreases": lambda c: "Part-time employment means reduced income — limited capacity to service debt.",
+            "increases": lambda c: "Customer has part-time income contributing to repayment capacity.",
+        },
+        "marital_married": {
+            "increases": lambda c: "Married customers statistically show higher repayment rates — dual income or shared financial responsibility.",
+            "decreases": lambda c: "Marital status does not contribute positively to repayment likelihood in this case.",
+        },
+        "prev_strategy_plan": {
+            "increases": lambda c: "Previously on a payment plan that succeeded — same strategy likely to work again.",
+            "decreases": lambda c: "Previous payment plan did not result in full recovery.",
+        },
+        "age": {
+            "increases": lambda c: f"Age {c.get('age',0)} is associated with higher financial stability and repayment reliability.",
+            "decreases": lambda c: f"Age {c.get('age',0)} is associated with lower financial stability in this customer segment.",
+        },
+        "num_kids": {
+            "decreases": lambda c: f"{c.get('num_kids',0)} dependent(s) increase financial pressure, reducing disposable income for debt repayment.",
+            "increases": lambda c: f"Number of dependants does not negatively impact repayment likelihood here.",
+        },
+    }
+
     def __init__(self, pay_model):
         self.pay_model = pay_model
         self.explainer = shap.TreeExplainer(pay_model.model)
@@ -61,16 +132,21 @@ class SHAPExplainer:
         }
 
     def top_drivers(self, customer: dict, n: int = 4) -> list[dict]:
-        """
-        Returns top N factors driving the prediction as a list of dicts:
-        [{ "factor", "direction", "impact", "sentence" }, ...]
-        """
         sv      = self.shap_values(customer)
         results = []
         for label, value in list(sv.items())[:n]:
             direction = "increases" if value > 0 else "decreases"
             impact    = "strongly" if abs(value) > 0.15 else "moderately" if abs(value) > 0.05 else "slightly"
-            sentence  = f"{label} {impact} {direction} repayment likelihood."
+
+            # Find the feature key from label
+            feat_key  = next((k for k, v in self.FEATURE_LABELS.items() if v == label), None)
+            template  = self.CONTEXT_TEMPLATES.get(feat_key, {}).get(direction)
+
+            if template:
+                sentence = template(customer)
+            else:
+                sentence = f"{label} {impact} {direction} repayment likelihood."
+
             results.append({
                 "factor":    label,
                 "direction": direction,
@@ -126,7 +202,14 @@ class NBATracer:
         # ── Timing reasoning ─────────────────────────────────────────────────
         timing = rec.get("recommended_timing", "—")
         sal_dt = customer.get("salary_payment_date", "—")
-        if "immediate" in timing.lower():
+        emp    = customer.get("employment_status", "")
+
+        if emp == "Unemployed":
+            traces["timing"] = (
+                f"🕐 **Morning contact** recommended — customer is unemployed so there is "
+                f"no salary date to optimise around. Morning hours have the highest answer rate."
+            )
+        elif "immediate" in timing.lower():
             traces["timing"] = (
                 f"🕐 **Immediate contact** recommended — salary has already been credited, "
                 f"making this the optimal payment window."
